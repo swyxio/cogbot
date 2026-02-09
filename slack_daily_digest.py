@@ -221,12 +221,11 @@ async def search_workspace(
 ) -> list[dict]:
     """Search a single workspace for messages in the date range.
 
-    Slack's search API with query ``*`` only matches the literal
-    asterisk character, which heavily biases toward bot messages that
-    use ``*bold*`` markdown.  To get exhaustive results we run a
-    ``from:@name`` query for every workspace member (which returns all
-    of that person's messages regardless of content) **plus** broad
-    catch-all queries, then deduplicate by message ts.
+    We run a ``from:@name`` query for every workspace member (which
+    returns all of that person's messages regardless of content) **plus**
+    ``has:link`` / ``has:file`` catch-all queries (excluding Devin bot)
+    to pick up Slack Connect / external users not in the member list.
+    Results are deduplicated by message ts.
 
     Per-user and catch-all searches run in parallel, rate-limited by
     the global semaphore.
@@ -265,9 +264,10 @@ async def search_workspace(
                 name=f"user:@{uname}",
             ))
 
-    # 2) Broad catch-all queries to pick up bot messages and anything
-    #    the per-user pass may have missed (e.g. webhook / app posts).
-    for query in ["*", "has:link", "has:reaction", "has:file"]:
+    # 2) Broad catch-all queries to pick up Slack Connect / external
+    #    users that don't appear in the workspace member list.
+    #    We exclude Devin (bot) which otherwise dominates these results.
+    for query in ["has:link -from:devin", "has:file -from:devin"]:
         tasks.append(asyncio.create_task(
             _search_one(query),
             name=f"broad:{query}",
