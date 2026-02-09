@@ -183,6 +183,21 @@ def get_local_tz() -> ZoneInfo:
         return ZoneInfo("America/Los_Angeles")
 
 
+def replace_user_mentions(text: str, user_map: dict[str, str]) -> str:
+    """Replace @U... user ID mentions with display names.
+    
+    Matches patterns like @U08M7MNCBM0 and replaces with @DisplayName.
+    """
+    def _replace(match: re.Match) -> str:
+        uid = match.group(1)
+        name = user_map.get(uid)
+        if name:
+            return f"@{name}"
+        return match.group(0)  # Keep original if not found
+    
+    return re.sub(r"@(U[A-Z0-9]+)", _replace, text)
+
+
 def format_human_datetime(epoch: float, local_tz: ZoneInfo) -> str:
     """Format a timestamp as human-readable relative time like 'yesterday 5pm' or '3:30am today'."""
     dt = datetime.fromtimestamp(epoch, tz=local_tz)
@@ -203,9 +218,7 @@ def format_human_datetime(epoch: float, local_tz: ZoneInfo) -> str:
         return f"{time_str} today"
     elif msg_date == today - timedelta(days=1):
         return f"yday {time_str}"
-    elif msg_date == today - timedelta(days=2):
-        return f"T-2days {time_str}"
-    elif (today - msg_date).days < 7 and (today - msg_date).days > 0:
+    elif 0 < (today - msg_date).days < 7:
         day_name = dt.strftime("%A").lower()  # e.g. "monday"
         return f"{day_name} {time_str}"
     else:
@@ -365,6 +378,12 @@ async def group_messages_by_thread(
     """Group messages by thread_ts, compute thread name, start/end times.
 
     Unknown user IDs are resolved in parallel via get_user_by_id.
+    
+    Output format is optimized for readability:
+    - Single-message threads use compact {time, username: text} format
+    - Multi-message threads include full messages array
+    - User @mentions in text are replaced with display names
+    - Redundant fields (thread_id, end_time when same as start) are omitted
     """
     threads: dict[str, list[dict]] = defaultdict(list)
     
@@ -373,14 +392,20 @@ async def group_messages_by_thread(
         thread_id = msg.get("thread_ts") or msg.get("ts", "0")
         threads[thread_id].append(msg)
 
-    # Collect unknown user IDs that need fetching
+    # Collect unknown user IDs from messages AND from @mentions in text
     unknown_uids: set[str] = set()
+    uid_pattern = re.compile(r"@(U[A-Z0-9]+)")
     for thread_msgs in threads.values():
         for msg in thread_msgs:
             author = msg.get("author", {})
             user_id = author.get("user_id", "") if isinstance(author, dict) else msg.get("user", "")
             if user_id and user_id not in user_map:
                 unknown_uids.add(user_id)
+            # Also find @mentions in text
+            text = msg.get("content", "") or msg.get("text", "")
+            for match in uid_pattern.findall(text):
+                if match not in user_map:
+                    unknown_uids.add(match)
 
     # Fetch unknown users in parallel
     if unknown_uids:
@@ -403,58 +428,58 @@ async def group_messages_by_thread(
         # Sort messages within thread by ts
         thread_msgs.sort(key=lambda m: float(m.get("ts", "0")))
         
-        # Get thread name from first message text (truncate for readability)
         first_msg = thread_msgs[0]
-        first_text = first_msg.get("content", "") or first_msg.get("text", "")
-        thread_name = first_text[:80]
-        if len(first_text) > 80:
-            thread_name += "…"
-        if not thread_name:
-            thread_name = "(no text)"
-        
-        # Compute start/end timestamps
         start_ts = float(thread_msgs[0].get("ts", "0"))
         end_ts = float(thread_msgs[-1].get("ts", "0"))
         
-        # Build simplified messages with username instead of user_id
-        simplified_msgs = []
+        # Get channel info
+        channel = first_msg.get("channel_name") or first_msg.get("channel")
+        
+        # Build messages with resolved usernames and @mentions
+        processed_msgs = []
         for msg in thread_msgs:
-            # Handle both formats: author.user_id (search results) and user (message get)
             author = msg.get("author", {})
             user_id = author.get("user_id", "") if isinstance(author, dict) else msg.get("user", "")
             username = user_map.get(user_id, user_id or "(unknown)")
-            # Handle both formats: content (search results) and text (message get)
             text = msg.get("content", "") or msg.get("text", "")
-            simplified = {
-                "username": username,
-                "text": text,
+            # Replace @U... mentions with display names
+            text = replace_user_mentions(text, user_map)
+            processed_msgs.append({"username": username, "text": text})
+        
+        # Compact format for single-message threads: "username": "text | time"
+        if len(thread_msgs) == 1:
+            username = processed_msgs[0]["username"]
+            text = processed_msgs[0]["text"]
+            time_str = format_human_datetime(start_ts, local_tz)
+            # Append time with delimiter, channel in parens if present
+            suffix = f" | {time_str}"
+            if channel:
+                suffix += f" ({channel})"
+            thread_entry = {username: text + suffix}
+        else:
+            # Multi-message thread: include thread_name and full messages
+            first_text = processed_msgs[0]["text"]
+            thread_name = first_text[:80]
+            if len(first_text) > 80:
+                thread_name += "…"
+            if not thread_name:
+                thread_name = "(no text)"
+            
+            thread_entry = {
+                "thread_name": thread_name,
+                "start_time": format_human_datetime(start_ts, local_tz),
+                "end_time": format_human_datetime(end_ts, local_tz),
+                "message_count": len(thread_msgs),
+                "messages": processed_msgs,
             }
-            # Preserve channel info if present
-            if "channel" in msg:
-                simplified["channel"] = msg["channel"]
-            if "channel_name" in msg:
-                simplified["channel_name"] = msg["channel_name"]
-            simplified_msgs.append(simplified)
+            if channel:
+                thread_entry["channel"] = channel
         
-        thread_entry = {
-            "thread_id": thread_id,
-            "thread_name": thread_name,
-            "start_time": format_human_datetime(start_ts, local_tz),
-            "end_time": format_human_datetime(end_ts, local_tz),
-            "message_count": len(thread_msgs),
-            "messages": simplified_msgs,
-        }
-        # Add channel info at thread level from first message
-        if "channel_name" in first_msg:
-            thread_entry["channel"] = first_msg["channel_name"]
-        elif "channel" in first_msg:
-            thread_entry["channel"] = first_msg["channel"]
-        
-        result.append(thread_entry)
+        result.append((start_ts, thread_entry))  # Keep ts for sorting
     
-    # Sort threads by start time
-    result.sort(key=lambda t: t["thread_id"])
-    return result
+    # Sort threads by start time, then strip the sort key
+    result.sort(key=lambda t: t[0])
+    return [entry for _, entry in result]
 
 
 async def build_digest(
@@ -603,7 +628,7 @@ async def async_main():
         "--output",
         type=str,
         default=None,
-        help="Output JSON file path. Default: slack_digest_<YYYYMMDD_HHMM>.json in cwd.",
+        help="Output JSON file path. Default: auto-named file in outputs/.",
     )
     parser.add_argument(
         "--concurrency",
@@ -653,8 +678,14 @@ async def async_main():
     if args.output:
         out_path = Path(args.output)
     else:
-        stamp = now.strftime("%Y%m%d_%H%M")
-        out_path = Path(f"slack_digest_{stamp}.json")
+        # Build descriptive filename: channels + time range
+        ws_names = [w["workspace_name"] for w in digest.get("workspaces", [])]
+        ws_slug = "_".join(sorted(ws_names)) if ws_names else "all"
+        end_stamp = end_dt.strftime("%Y%m%d_%H%M")
+        script_dir = Path(__file__).resolve().parent
+        out_dir = script_dir / "outputs"
+        out_dir.mkdir(exist_ok=True)
+        out_path = out_dir / f"slack_digest_{ws_slug}_{end_stamp}.json"
 
     out_path.write_text(json.dumps(digest, indent=2, ensure_ascii=False) + "\n")
     log.info("✅ Wrote %d messages (%d threads) to %s",

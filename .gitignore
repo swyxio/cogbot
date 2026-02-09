@@ -1,2 +1,5 @@
-*.json
-# agent-slack/
+# *.json
+agent-slack/
+outputs/
+.DS_Store
+env

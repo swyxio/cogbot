@@ -1,0 +1,18 @@
+[
+  {
+    "timestamp": "2026-02-09T11:28:45.608340+00:00",
+    "input_length": 63639,
+    "output_length": 20410,
+    "latency_seconds": 143.552,
+    "model": "claude-opus-4.6",
+    "backend": "windsurf"
+  },
+  {
+    "timestamp": "2026-02-09T11:36:00.717217+00:00",
+    "input_length": 63639,
+    "output_length": 6838,
+    "latency_seconds": 21.479,
+    "model": "gemini-3-flash",
+    "backend": "windsurf"
+  }
+]
